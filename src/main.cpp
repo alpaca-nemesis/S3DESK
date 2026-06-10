@@ -82,6 +82,13 @@ volatile uint8_t v_key_code = 0x00;
 unsigned long screen_off_time = 0; 
 bool is_screen_on = true;          
 
+// ================= 屏幕平滑显示与过滤缓冲变量 =================
+float target_height = 0.0f;
+float current_display_height = 0.0f;
+bool is_target_numeric = false;
+bool has_valid_height = false;
+char current_non_numeric_str[16] = "---";
+
 // 使用高速硬件寄存器进行 SCL/SDA 读取
 inline bool getSCL() { return (REG_READ(GPIO_IN_REG) & (1 << SCL_IN)) != 0; }
 inline bool getSDA() { return (REG_READ(GPIO_IN_REG) & (1 << SDA_IN)) != 0; }
@@ -377,9 +384,9 @@ void setup() {
     // 默认高电平释放 SDA 总线
     REG_WRITE(GPIO_OUT_W1TS_REG, (1 << SDA_IN));
 
-    // 绑定全新安全引脚给硬件 I2C0，并设置 400kHz 高速时钟以降低 OLED 刷新时对主线程的占用时间
+    // 绑定全新安全引脚给硬件 I2C0，并设置 800kHz 超高速时钟以降低 OLED 刷新时对主线程的占用时间
     Wire.begin(OLED_SDA, OLED_SCL); 
-    Wire.setClock(400000); 
+    Wire.setClock(800000); 
     u8g2.begin();
 
     // 开机屏幕背光提示，10秒后自动关闭
@@ -494,36 +501,49 @@ void loop() {
         }
     }
 
-    // 4. 动态反解高度数据并刷新屏幕
+    // 4. 动态反解数据包并更新目标状态
     if (data_updated) { 
         data_updated = false;
 
-        // 【防长亮增益过滤】：对比上一次的高度缓存，只有在高度数值发生真实变化时（代表桌子在动），才刷新一分钟寿命
+        // 【防长亮增益过滤】：对比上一次的高度缓存，只有在高度数值发生真实变化时（代表桌子在动），才刷新屏幕关闭倒计时
         static uint8_t last_display_ram[4] = {0xFF, 0xFF, 0xFF, 0xFF};
         bool height_changed = (display_ram[0] != last_display_ram[0] ||
                                display_ram[1] != last_display_ram[1] ||
                                display_ram[2] != last_display_ram[2] ||
                                display_ram[3] != last_display_ram[3]);
         if (height_changed) {
-            screen_off_time = now + 12000; // 升降桌高度在变，屏幕不断自动续期一分钟
+            screen_off_time = now + 12000; // 升降桌高度在变，屏幕不断自动续期 12 秒
             last_display_ram[0] = display_ram[0];
             last_display_ram[1] = display_ram[1];
             last_display_ram[2] = display_ram[2];
             last_display_ram[3] = display_ram[3];
         }
 
-        // 唯有在屏幕唤醒生存期内，才消耗性能去刷总线，全黑时在后台保持静默
-        if (is_screen_on) {
-            char c1 = decodeSegment(display_ram[0]); 
-            char c2 = decodeSegment(display_ram[1]); 
-            char c3 = decodeSegment(display_ram[2]);
-            char c4 = decodeSegment(display_ram[3]);
-            
-            // 智能数码管高度格式判断：提取其中的有效数字
+        char c1 = decodeSegment(display_ram[0]); 
+        char c2 = decodeSegment(display_ram[1]); 
+        char c3 = decodeSegment(display_ram[2]);
+        char c4 = decodeSegment(display_ram[3]);
+        
+        // 统计有效非空字符个数
+        int valid_char_count = 0;
+        char chars[4] = {c1, c2, c3, c4};
+        for (int i = 0; i < 4; i++) {
+            if (chars[i] != ' ' && chars[i] != 0) {
+                valid_char_count++;
+            }
+        }
+
+        // 过滤干扰包（如 [0x00, 0x00, 0x00, 0xD7] 或字符不足的包）
+        bool is_valid_packet = true;
+        if (valid_char_count < 3 || 
+            (display_ram[0] == 0x00 && display_ram[1] == 0x00 && display_ram[2] == 0x00 && display_ram[3] == 0xD7)) {
+            is_valid_packet = false;
+        }
+
+        if (is_valid_packet) {
             bool is_numeric = true;
             char digits[5];
             int digit_idx = 0;
-            char chars[4] = {c1, c2, c3, c4};
             for (int i = 0; i < 4; i++) {
                 if (chars[i] >= '0' && chars[i] <= '9') {
                     digits[digit_idx++] = chars[i];
@@ -533,54 +553,79 @@ void loop() {
             }
             digits[digit_idx] = '\0';
 
-            char height_str[16];
-            bool should_draw = true;
             if (is_numeric && digit_idx >= 3) {
-                // 如果是纯数字，将最后一位当作小数位，前面作为整数位
+                float target_val = 0.0f;
                 if (digit_idx == 3) {
-                    snprintf(height_str, sizeof(height_str), "%c%c.%c", digits[0], digits[1], digits[2]);
+                    target_val = (digits[0] - '0') * 10.0f + (digits[1] - '0') + (digits[2] - '0') * 0.1f;
                 } else if (digit_idx == 4) {
-                    snprintf(height_str, sizeof(height_str), "%c%c%c.%c", digits[0], digits[1], digits[2], digits[3]);
+                    target_val = (digits[0] - '0') * 100.0f + (digits[1] - '0') * 10.0f + (digits[2] - '0') + (digits[3] - '0') * 0.1f;
+                }
+                
+                target_height = target_val;
+                is_target_numeric = true;
+                if (!has_valid_height) {
+                    current_display_height = target_val;
+                    has_valid_height = true;
                 }
             } else if (!is_numeric) {
-                // 非纯数字状态（如 "rSt", "E07"），直接拼接显示原始有效字符
+                is_target_numeric = false;
                 int write_idx = 0;
                 for (int i = 0; i < 4; i++) {
                     if (chars[i] != ' ' && chars[i] != 0) {
-                        height_str[write_idx++] = chars[i];
+                        current_non_numeric_str[write_idx++] = chars[i];
                     }
                 }
-                height_str[write_idx] = '\0';
+                current_non_numeric_str[write_idx] = '\0';
                 if (write_idx == 0) {
-                    strcpy(height_str, "---");
+                    strcpy(current_non_numeric_str, "---");
                 }
+            }
+        }
+    }
+
+    // 5. 30 FPS 定时平滑刷新屏幕
+    static unsigned long last_screen_update = 0;
+    if (now - last_screen_update >= 30) {
+        last_screen_update = now;
+
+        if (is_screen_on) {
+            bool need_draw = false;
+            char height_str[16] = "";
+
+            if (is_target_numeric && has_valid_height) {
+                float diff = target_height - current_display_height;
+                if (fabs(diff) > 0.01f) {
+                    if (fabs(diff) < 0.08f) {
+                        current_display_height = target_height;
+                    } else {
+                        current_display_height += diff * 0.35f; // 平滑渐变系数
+                    }
+                    need_draw = true;
+                }
+                snprintf(height_str, sizeof(height_str), "%.1f", current_display_height);
             } else {
-                // 纯数字但有效位数少于 3 位（比如调完高度后的单数包），忽略，不更新屏幕显示
-                should_draw = false;
-            }
-
-            // 过滤无效的干扰包（如 [0x00, 0x00, 0x00, 0xD7]）或有效字符数少于 3 的包，防止显示 transient 错误数字
-            int valid_char_count = 0;
-            for (int i = 0; i < 4; i++) {
-                if (chars[i] != ' ' && chars[i] != 0) {
-                    valid_char_count++;
+                // 非纯数字状态直接显示字符
+                static char last_non_numeric[16] = "";
+                if (strcmp(current_non_numeric_str, last_non_numeric) != 0) {
+                    strcpy(last_non_numeric, current_non_numeric_str);
+                    need_draw = true;
                 }
-            }
-            if (valid_char_count < 3 || 
-                (display_ram[0] == 0x00 && display_ram[1] == 0x00 && display_ram[2] == 0x00 && display_ram[3] == 0xD7)) {
-                should_draw = false;
+                strcpy(height_str, current_non_numeric_str);
             }
 
-            if (should_draw) {
+            // 屏幕刚唤醒时强制重画一次
+            static bool was_screen_on = false;
+            if (is_screen_on && !was_screen_on) {
+                need_draw = true;
+            }
+            was_screen_on = is_screen_on;
+
+            if (need_draw && height_str[0] != '\0') {
                 u8g2.clearBuffer();
-                // u8g2.setFont(u8g2_font_logisoso54_tn); // 54像素高顺滑纯大字
-                u8g2.setFont(u8g2_font_logisoso32_tf); // 32像素高顺滑纯大字
-                
-                // 动态测量字符串像素宽度，实现任意长度内容的数学居中对齐
+                u8g2.setFont(u8g2_font_logisoso32_tf);
                 int width = u8g2.getStrWidth(height_str);
                 int x_pos = (128 - width) / 2;
-                
-                u8g2.drawStr(x_pos, 48, height_str); // 极简呈现，不带任何单位与装饰
+                u8g2.drawStr(x_pos, 48, height_str);
                 u8g2.sendBuffer();
             }
         }
